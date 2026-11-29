@@ -33,7 +33,7 @@ export function findNearestSeat(
   x: number,
   z: number,
   seats: SeatConfig[] = CITY_SEATS,
-  maxDist = 1.75,
+  maxDist = 1.0,
 ): SeatConfig | null {
   let best: SeatConfig | null = null;
   let bestD = maxDist;

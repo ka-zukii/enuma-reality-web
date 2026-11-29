@@ -15,6 +15,7 @@ import { Avatar3D } from "@/components/Avatar3D";
 import { GhostGroup } from "@/components/GhostGroup";
 import { CityEnvironment } from "@/components/CityEnvironment";
 import { InteriorEnvironment } from "@/components/interiors/InteriorEnvironment";
+import { InteriorNpcs } from "@/components/npc/InteriorNpcs";
 import { WorldLighting, type TimeMode } from "@/components/WorldLighting";
 import type { WeatherOverride } from "@/components/RainEffect";
 import { type MemberRole, type PlayerStatus, type RemotePlayer } from "@/types";
@@ -26,6 +27,7 @@ import {
   type InteriorConfig,
   type Vec3,
 } from "@/config/buildings";
+import { NPC_TALK_RADIUS } from "@/config/npcs";
 import {
   floorOfElevation,
   gateFloorAt,
@@ -150,6 +152,7 @@ export function OfficeScene({
 }: OfficeSceneProps) {
   const isInterior = interior !== undefined;
   const bounds = interior ? interior.config.bounds : CITY_BOUNDS;
+
   // Batas jarak kamera: sampai menyentuh dinding (raycast ke geometri interior / kota).
   // Saat tembok sudah tidak menghalangi, kamera kembali ke jarak yang diinginkan pemain.
   useFrame(({ camera }, delta) => {
@@ -206,11 +209,12 @@ export function OfficeScene({
   const [openDoors, setOpenDoors] = useState<Record<string, boolean>>({});
   // Salinan status pintu untuk dibaca di useFrame (tanpa re-render)
   const openDoorsRef = useRef(openDoors);
-  openDoorsRef.current = openDoors;  
+  openDoorsRef.current = openDoors;
+
   const baseObstacles = interior ? interior.config.obstacles : CITY_OBSTACLES;
-  // Pintu tertutup: daun pintu jadi penghalang. Pintu terbuka: potongan dinding di lubang pintu dibuka
+  const activeSeats = interior?.config.seats ?? CITY_SEATS;
+
   // Penghalang: pintu tertutup menambah penghalang daun pintu; pintu terbuka melubangi dinding
-  const activeSeats = interior?.config.seats ?? CITY_SEATS;  
   const obstacles = (() => {
     const doorList = interior?.config.doors ?? [];
     if (doorList.length === 0) return baseObstacles;
@@ -235,9 +239,25 @@ export function OfficeScene({
     }
     return result;
   })();
+
   const spawn: Vec3 = interior
     ? interior.config.spawn
     : (initialPosition ?? DEFAULT_SPAWN);
+  // Arah hadap awal: menjauhi pintu, sehingga kamera melihat wajah karakter
+  const spawnYaw = (() => {
+    if (interior) {
+      // Di dalam gedung: menghadap ke dalam, dari pintu keluar menuju titik spawn
+      const e = interior.config.exit.position;
+      return Math.atan2(spawn[0] - e[0], spawn[2] - e[2]);
+    }
+    // Di kota: menjauhi gedung, dari pusat gedung menuju pintunya
+    const b = BUILDINGS.find((bd) => distXZ(bd.entrance, spawn) < 0.6);
+    if (b) {
+      return Math.atan2(b.entrance[0] - b.footprint.x, b.entrance[2] - b.footprint.z);
+    }
+    return 0;
+  })();
+  const spawnAppliedRef = useRef(false);    
 
   const localStateRef = useRef<PlayerTickData>({
     position: [spawn[0], spawn[1], spawn[2]],
@@ -257,7 +277,7 @@ export function OfficeScene({
   const riderRef = useRef<RiderState>({ riding: false, rx: 0, rz: 0 });
   const sittingSeatRef = useRef<SeatConfig | null>(null);
   const standPosRef = useRef<Vec3>([spawn[0], spawn[1], spawn[2]]);
-  /** Petunjuk naik/turun trem & duduk di atas kepala pemain (diubah langsung, tanpa re-render) */
+
   // Hint tombol interaksi dikirim ke overlay di luar Canvas (lihat InteractHint)
   useEffect(() => () => setInteractHint(null), []);
 
@@ -377,6 +397,12 @@ export function OfficeScene({
   }, [isChatFocused]);
 
   // Saat chat diaktifkan, tombol gerak tidak boleh tersisa sebagai "tertekan"
+  useEffect(() => {
+    if (!isChatFocused) return;
+    const keys = keysPressed.current;
+    for (const code of Object.keys(keys)) keys[code] = false;
+  }, [isChatFocused]);
+
   // Reset semua pintu saat pindah gedung
   useEffect(() => {
     setOpenDoors({});
@@ -460,6 +486,23 @@ export function OfficeScene({
     const delta = Math.min(rawDelta, MAX_DT);
     const keys = keysPressed.current;
     const camera = state.camera;
+
+    // Sekali saat scene muncul: karakter menghadap arah spawnYaw, kamera di depannya
+    if (!spawnAppliedRef.current && controlsRef.current && !spectator) {
+      spawnAppliedRef.current = true;
+      localStateRef.current = { ...localStateRef.current, rotationY: spawnYaw };
+      const ctrl = controlsRef.current;
+      const eyeY = spawn[1] + 1.2;
+      ctrl.target.set(spawn[0], eyeY, spawn[2]);
+      const dist = FOLLOW_MIN_DIST + 0.6;
+      camera.position.set(
+        spawn[0] + Math.sin(spawnYaw) * dist,
+        eyeY + 0.3,
+        spawn[2] + Math.cos(spawnYaw) * dist,
+      );
+      prefDistRef.current = dist;
+      desiredDistRef.current = null;
+    }    
 
     // Arah depan kamera diproyeksikan ke bidang horizontal XZ
     const forward = forwardVec.current;
@@ -640,6 +683,27 @@ export function OfficeScene({
         if (best) {
           hint = openDoorsRef.current[best.id] ? "Tutup Pintu" : "Buka Pintu";
         }
+        // NPC di dalam gedung: tombol "Bicara" bila tidak ada hint pintu
+        if (!hint) {
+          const npcs = interiorRef.current?.config.npcs ?? [];
+          for (const n of npcs) {
+            if (
+              Math.hypot(cur.position[0] - n.pos[0], cur.position[2] - n.pos[2]) <=
+              NPC_TALK_RADIUS
+            ) {
+              hint = `Bicara dengan ${n.name}`;
+              break;
+            }
+          }
+        }
+        // Kursi di dalam gedung: tombol "Duduk" atau "Berdiri"
+        if (!hint) {
+          if (sittingSeatRef.current) {
+            hint = "Berdiri";
+          } else if (findNearestSeat(cur.position[0], cur.position[2], activeSeats)) {
+            hint = "Duduk";
+          }
+        }        
       }
       setInteractHint(
         hint ? { label: hint, key: !hint.startsWith("Tunggu") } : null,
@@ -816,22 +880,22 @@ export function OfficeScene({
       {isInterior && <color attach="background" args={["#e2e8f0"]} />}
       {isInterior ? (
         <>
-        <ambientLight intensity={0.9} color="#ffffff" />
-        <directionalLight
-          position={[25, 45, 25]}
-          intensity={1.5}
-          castShadow
-          shadow-mapSize-width={1024}
-          shadow-mapSize-height={1024}
-          shadow-camera-far={90}
-          shadow-camera-left={-25}
-          shadow-camera-right={25}
-          shadow-camera-top={25}
-          shadow-camera-bottom={-25}
-          shadow-bias={-0.0005}
-          shadow-normalBias={0.04}
-        />
-        <hemisphereLight args={["#ffffff", "#cbd5e1", 0.6]} />
+          <ambientLight intensity={0.9} color="#ffffff" />
+          <directionalLight
+            position={[25, 45, 25]}
+            intensity={1.5}
+            castShadow
+            shadow-mapSize-width={1024}
+            shadow-mapSize-height={1024}
+            shadow-camera-far={90}
+            shadow-camera-left={-25}
+            shadow-camera-right={25}
+            shadow-camera-top={25}
+            shadow-camera-bottom={-25}
+            shadow-bias={-0.0005}
+            shadow-normalBias={0.04}
+          />
+          <hemisphereLight args={["#ffffff", "#cbd5e1", 0.6]} />
         </>
       ) : (
         <WorldLighting timeMode={timeMode} weatherOverride={weatherOverride} />
@@ -856,6 +920,8 @@ export function OfficeScene({
       />
 
       {environment}
+
+      {interior && <InteriorNpcs config={interior.config} />}
 
       {!spectator && (
         <Avatar3D

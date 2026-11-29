@@ -137,7 +137,7 @@ export const AVATAR_PRESETS: AvatarPreset[] = [
     id: "female_2",
     name: "Nadia",
     gender: "female",
-    styleLabel: "Modern Hijab",
+    styleLabel: "Modern Casual",
     outfit: "hijab_blazer",
     skin: "#ecc09d",
     hair: "#9f1239",
